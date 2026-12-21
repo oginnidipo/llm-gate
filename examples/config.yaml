@@ -1,0 +1,41 @@
+# llm-gate example configuration.
+#
+# Provider API keys are read from the environment variables named by
+# api_key_env. Never put key values in this file.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  log_level: info
+
+providers:
+  openai:
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    timeout_seconds: 60
+    connect_timeout_seconds: 5
+
+  # Any OpenAI-compatible endpoint works: Azure-hosted gateways, vLLM, Ollama, etc.
+  local-vllm:
+    base_url: http://127.0.0.1:8000/v1
+    timeout_seconds: 120
+
+  openrouter:
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    headers:
+      x-title: llm-gate
+
+# Clients address models by the public name on the left. upstream_model renames
+# the model in the request sent to the provider.
+routes:
+  - model: gpt-4o-mini
+    provider: openai
+  - model: gpt-4o
+    provider: openai
+  - model: llama-3.1-8b
+    provider: local-vllm
+    upstream_model: meta-llama/Llama-3.1-8B-Instruct
+  - model: claude-sonnet
+    provider: openrouter
+    upstream_model: anthropic/claude-sonnet-4
