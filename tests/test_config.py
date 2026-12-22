@@ -108,3 +108,67 @@ def test_invalid_timeout_is_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match="timeout_seconds"):
         load_config(write(tmp_path, text), environ=ENV)
+
+
+def test_loads_pricing_and_tenant_policies(tmp_path: Path) -> None:
+    text = VALID + """
+pricing:
+  gpt-4o-mini:
+    input_per_1m_usd: 0.2
+    output_per_1m_usd: 0.8
+default_tenant_policy:
+  rate_limit:
+    requests: 10
+    window_seconds: 60
+  budget:
+    max_tokens: 1000
+    max_usd: 1.5
+    window_seconds: 3600
+tenants:
+  team-a:
+    rate_limit:
+      requests: 50
+      tokens: 5000
+      window_seconds: 30
+    budget:
+      max_usd: 25.0
+  exempt: {}
+"""
+    cfg = load_config(write(tmp_path, text), environ=ENV)
+    assert cfg.pricing["gpt-4o-mini"].input_per_1m_usd == 0.2
+    assert cfg.policy_for_tenant("team-a") == cfg.tenants["team-a"]
+    assert cfg.policy_for_tenant("unknown-team") == cfg.default_tenant_policy
+    assert cfg.policy_for_tenant(None) == cfg.default_tenant_policy
+    assert cfg.policy_for_tenant("exempt") == cfg.tenants["exempt"]
+    assert cfg.policy_for_tenant("exempt").rate_limit is None
+
+
+@pytest.mark.parametrize(
+    ("extra", "needle"),
+    [
+        (
+            "pricing:\n  m:\n    input_per_1m_usd: -1\n    output_per_1m_usd: 1\n",
+            "input_per_1m_usd",
+        ),
+        ("pricing:\n  m:\n    input_per_1m_usd: 1\n", "output_per_1m_usd"),
+        ("tenants:\n  bad tenant!:\n    {}\n", "invalid tenant name"),
+        ("tenants:\n  a:\n    rate_limit: {}\n", "at least one of 'requests' or 'tokens'"),
+        ("tenants:\n  a:\n    rate_limit:\n      requests: 0\n", "requests"),
+        (
+            "tenants:\n  a:\n    rate_limit:\n      requests: 5\n      window_seconds: -10\n",
+            "window_seconds",
+        ),
+        ("tenants:\n  a:\n    budget: {}\n", "at least one of 'max_tokens' or 'max_usd'"),
+        ("tenants:\n  a:\n    budget:\n      max_tokens: -5\n", "max_tokens"),
+        ("tenants:\n  a:\n    budget:\n      max_usd: 0\n", "max_usd"),
+        (
+            "tenants:\n  a:\n    budget:\n      max_usd: 1.0\n      window_seconds: 0\n",
+            "window_seconds",
+        ),
+        ("default_tenant_policy:\n  unknown_field: 1\n", "unknown_field"),
+    ],
+)
+def test_invalid_policy_config_is_rejected(tmp_path: Path, extra: str, needle: str) -> None:
+    with pytest.raises(ConfigError) as exc:
+        load_config(write(tmp_path, VALID + "\n" + extra), environ=ENV)
+    assert needle in str(exc.value)

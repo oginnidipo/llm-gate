@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_TENANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 NL = chr(10)
 
 
@@ -76,10 +77,55 @@ class RouteConfig(_Strict):
     upstream_model: str | None = Field(default=None, min_length=1)
 
 
+class ModelPricingConfig(_Strict):
+    """Per-model token pricing in USD per 1,000,000 tokens."""
+
+    input_per_1m_usd: float = Field(ge=0)
+    output_per_1m_usd: float = Field(ge=0)
+
+
+class RateLimitConfig(_Strict):
+    """Sliding-window rate limit for a tenant."""
+
+    requests: int | None = Field(default=None, gt=0)
+    tokens: int | None = Field(default=None, gt=0)
+    window_seconds: float = Field(default=60.0, gt=0, le=86400)
+
+    @model_validator(mode="after")
+    def _check_at_least_one_limit(self) -> RateLimitConfig:
+        if self.requests is None and self.tokens is None:
+            raise ValueError("rate_limit must set at least one of 'requests' or 'tokens'")
+        return self
+
+
+class BudgetConfig(_Strict):
+    """Rolling-window token and USD spend budget for a tenant."""
+
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_usd: float | None = Field(default=None, gt=0)
+    window_seconds: float = Field(default=86400.0, gt=0, le=2_592_000)
+
+    @model_validator(mode="after")
+    def _check_at_least_one_limit(self) -> BudgetConfig:
+        if self.max_tokens is None and self.max_usd is None:
+            raise ValueError("budget must set at least one of 'max_tokens' or 'max_usd'")
+        return self
+
+
+class TenantPolicyConfig(_Strict):
+    """Rate limit and budget policy applied to a tenant."""
+
+    rate_limit: RateLimitConfig | None = None
+    budget: BudgetConfig | None = None
+
+
 class GatewayConfig(_Strict):
     server: ServerConfig = Field(default_factory=ServerConfig)
     providers: dict[str, ProviderConfig] = Field(min_length=1)
     routes: list[RouteConfig] = Field(min_length=1)
+    pricing: dict[str, ModelPricingConfig] = Field(default_factory=dict)
+    tenants: dict[str, TenantPolicyConfig] = Field(default_factory=dict)
+    default_tenant_policy: TenantPolicyConfig | None = None
 
     @field_validator("providers")
     @classmethod
@@ -87,6 +133,16 @@ class GatewayConfig(_Strict):
         for name in value:
             if not _NAME.match(name):
                 raise ValueError(f"invalid provider name {name!r}")
+        return value
+
+    @field_validator("tenants")
+    @classmethod
+    def _check_tenant_names(
+        cls, value: dict[str, TenantPolicyConfig]
+    ) -> dict[str, TenantPolicyConfig]:
+        for name in value:
+            if not _TENANT_NAME.match(name):
+                raise ValueError(f"invalid tenant name {name!r}")
         return value
 
     @model_validator(mode="after")
@@ -104,6 +160,12 @@ class GatewayConfig(_Strict):
 
     def route_table(self) -> dict[str, RouteConfig]:
         return {route.model: route for route in self.routes}
+
+    def policy_for_tenant(self, tenant_id: str | None) -> TenantPolicyConfig | None:
+        key = tenant_id or "default"
+        if key in self.tenants:
+            return self.tenants[key]
+        return self.default_tenant_policy
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):

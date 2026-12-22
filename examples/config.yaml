@@ -39,3 +39,37 @@ routes:
   - model: claude-sonnet
     provider: openrouter
     upstream_model: anthropic/claude-sonnet-4
+
+# Optional per-model pricing overrides (USD per 1M tokens). Built-in defaults
+# exist for common OpenAI and Anthropic models.
+pricing:
+  llama-3.1-8b:
+    input_per_1m_usd: 0.0
+    output_per_1m_usd: 0.0
+  claude-sonnet:
+    input_per_1m_usd: 3.0
+    output_per_1m_usd: 15.0
+
+# Fallback policy for tenants without an explicit entry under tenants (and
+# requests that omit X-Tenant-Id, which use tenant "default").
+default_tenant_policy:
+  rate_limit:
+    requests: 60
+    window_seconds: 60
+  budget:
+    max_tokens: 500000
+    max_usd: 10.0
+    window_seconds: 86400
+
+# Per-tenant overrides keyed by X-Tenant-Id.
+tenants:
+  team-a:
+    rate_limit:
+      requests: 120
+      tokens: 100000
+      window_seconds: 60
+    budget:
+      max_tokens: 2000000
+      max_usd: 50.0
+      window_seconds: 86400
+  internal-eval: {}

@@ -12,7 +12,7 @@ A gateway puts that in one place. Applications talk to one OpenAI-compatible end
 
 ## Status
 
-This is milestone 1: the proxy and routing core.
+Milestone 2: proxy and routing core plus per-tenant budgets and sliding-window rate limits.
 
 Working now:
 
@@ -23,15 +23,16 @@ Working now:
 - Model aliases (`upstream_model`) so the public name can differ from the provider's name
 - Tenant (`X-Tenant-Id`) and request ID (`X-Request-Id`) extraction, with malformed values rejected
 - Structured OpenAI-style errors for upstream failures, timeouts, and bad requests
+- Per-tenant rolling token and USD budgets with built-in model pricing and config overrides
+- Sliding-window request and token rate limits with `Retry-After` and `X-RateLimit-*` headers
 
 Planned, in order:
 
-1. Per-tenant token and dollar budgets
-2. Provider fallback with circuit breaking
-3. PII redaction at the request and response boundary
-4. OpenTelemetry GenAI traces, Prometheus metrics, and a Grafana dashboard
+1. Provider fallback with circuit breaking
+2. PII redaction at the request and response boundary
+3. OpenTelemetry GenAI traces, Prometheus metrics, and a Grafana dashboard
 
-Not in scope yet: client authentication, rate limiting, embeddings, and the Responses API.
+Not in scope yet: client authentication, embeddings, and the Responses API.
 
 ## Architecture
 
@@ -48,7 +49,9 @@ client ──HTTP──> llm-gate ──HTTP──> provider A (OpenAI-compatibl
 | `config.py` | Pydantic schema and YAML loading. Rejects unknown keys, duplicate keys, unknown providers, duplicate routes, and missing provider credentials. |
 | `models.py` | OpenAI-compatible request, response, usage, and error shapes. |
 | `router.py` | Resolves a public model to a provider, extracts tenant and request context from headers, and dispatches upstream with `httpx.AsyncClient`. |
-| `app.py` | FastAPI routes, streaming relay, and translation of upstream failures into client-facing errors. |
+| `pricing.py` | Built-in model pricing table, USD cost calculation, and fallback token estimation. |
+| `limits.py` | Thread-safe sliding-window rate limits and rolling token/USD budget enforcement. |
+| `app.py` | FastAPI routes, policy enforcement, streaming relay, and translation of upstream failures into client-facing errors. |
 | `cli.py` | `llm-gate serve` and `llm-gate validate`. |
 
 ## Quickstart
@@ -118,6 +121,8 @@ Provider keys are referenced by environment variable name. If a referenced varia
 | Unknown model | 404 | `model_not_found` |
 | Invalid JSON or request | 400 | `invalid_json`, `invalid_request` |
 | Malformed `X-Tenant-Id` or `X-Request-Id` | 400 | `invalid_header` |
+| Tenant rate limit exceeded | 429 | `rate_limit_exceeded` |
+| Tenant token or USD budget exceeded | 429 | `budget_exceeded` |
 | Upstream 4xx (except 401/403) | same as upstream | `upstream_rejected_request` |
 | Upstream 401/403 | 502 | `upstream_error` |
 | Upstream 5xx | 502 | `upstream_error` |

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from llm_gate import __version__
 from llm_gate.config import GatewayConfig
+from llm_gate.limits import AcquireDecision, BudgetExceeded, PolicyEnforcer, RateLimitExceeded
 from llm_gate.models import (
     ChatCompletionRequest,
     ErrorResponse,
@@ -29,6 +30,7 @@ from llm_gate.models import (
     Usage,
     error_response,
 )
+from llm_gate.pricing import PricingTable, extract_completion_text, normalize_usage
 from llm_gate.router import (
     RELAYED_RESPONSE_HEADERS,
     REQUEST_ID_HEADER,
@@ -41,6 +43,56 @@ from llm_gate.router import (
 )
 
 logger = logging.getLogger("llm_gate")
+
+
+class _SSEUsageCollector:
+    """Passively inspects relayed SSE bytes to capture usage or delta text for accounting."""
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._usage: Usage | None = None
+        self._delta_parts: list[str] = []
+
+    def feed(self, chunk: bytes) -> None:
+        self._buffer += chunk.decode("utf-8", errors="ignore")
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._process_line(line)
+
+    def finish(self) -> tuple[Usage | None, str]:
+        if self._buffer:
+            self._process_line(self._buffer)
+            self._buffer = ""
+        return self._usage, "".join(self._delta_parts)
+
+    def _process_line(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            return
+        payload = stripped[5:].strip()
+        if not payload or payload == "[DONE]":
+            return
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+        raw_usage = obj.get("usage")
+        if raw_usage is not None:
+            parsed = Usage.from_upstream(raw_usage)
+            if parsed is not None:
+                self._usage = parsed
+        choices = obj.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        self._delta_parts.append(content)
 
 
 def _json_error(
@@ -62,8 +114,15 @@ def _json_error(
     return JSONResponse(body.model_dump(), status_code=status_code, headers=out_headers)
 
 
-def _relay_headers(upstream: httpx.Headers, request_id: str) -> dict[str, str]:
+def _relay_headers(
+    upstream: httpx.Headers,
+    request_id: str,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     headers = {name: upstream[name] for name in RELAYED_RESPONSE_HEADERS if name in upstream}
+    if extra:
+        for k, v in extra.items():
+            headers.setdefault(k, v)
     headers[REQUEST_ID_HEADER] = request_id
     return headers
 
@@ -157,6 +216,7 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     environ: Mapping[str, str] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     env = os.environ if environ is None else environ
 
@@ -168,6 +228,8 @@ def create_app(
 
     app = FastAPI(title="llm-gate", version=__version__, lifespan=lifespan)
     app.state.config = config
+    app.state.enforcer = PolicyEnforcer(config, clock=clock)
+    app.state.pricing = PricingTable(config.pricing)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -260,15 +322,62 @@ def create_app(
                 request_id=ctx.request_id,
             )
 
+        enforcer: PolicyEnforcer = request.app.state.enforcer
+        pricing: PricingTable = request.app.state.pricing
+        try:
+            decision = enforcer.check_and_acquire(ctx.tenant_id)
+        except RateLimitExceeded as exc:
+            _log(
+                "chat.completion.rejected",
+                ctx,
+                route,
+                status=429,
+                error="rate_limit_exceeded",
+                dimension=exc.dimension,
+                retry_after=exc.retry_after_seconds,
+            )
+            return _json_error(
+                429,
+                str(exc),
+                error_type="rate_limit_error",
+                code="rate_limit_exceeded",
+                request_id=ctx.request_id,
+                headers=exc.headers(),
+            )
+        except BudgetExceeded as exc:
+            _log(
+                "chat.completion.rejected",
+                ctx,
+                route,
+                status=429,
+                error="budget_exceeded",
+                dimension=exc.dimension,
+                retry_after=exc.retry_after_seconds,
+            )
+            return _json_error(
+                429,
+                str(exc),
+                error_type="insufficient_quota",
+                code="budget_exceeded",
+                request_id=ctx.request_id,
+                headers=exc.headers(),
+            )
+
         if parsed.stream:
-            return await _stream(router, route, raw, ctx)
-        return await _complete(router, route, raw, ctx)
+            return await _stream(router, route, raw, ctx, enforcer, pricing, decision)
+        return await _complete(router, route, raw, ctx, enforcer, pricing, decision)
 
     return app
 
 
 async def _complete(
-    router: Router, route: ResolvedRoute, payload: dict[str, Any], ctx: RequestContext
+    router: Router,
+    route: ResolvedRoute,
+    payload: dict[str, Any],
+    ctx: RequestContext,
+    enforcer: PolicyEnforcer,
+    pricing: PricingTable,
+    decision: AcquireDecision,
 ) -> Response:
     started = time.monotonic()
     try:
@@ -322,25 +431,42 @@ async def _complete(
         )
         return _upstream_error_response(err, ctx)
 
-    usage = Usage.from_upstream(data.get("usage"))
+    raw_usage = Usage.from_upstream(data.get("usage"))
+    usage = normalize_usage(
+        raw_usage,
+        payload=payload,
+        completion_text=extract_completion_text(data),
+    )
+    cost_usd = pricing.calculate_cost_usd(
+        route.public_model, usage, upstream_model=route.upstream_model
+    )
+    enforcer.record_usage(ctx.tenant_id, total_tokens=usage.total_tokens, cost_usd=cost_usd)
+
     _log(
         "chat.completion",
         ctx,
         route,
         status=200,
         duration_ms=_ms(started),
-        prompt_tokens=usage.prompt_tokens if usage else None,
-        completion_tokens=usage.completion_tokens if usage else None,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        cost_usd=cost_usd,
     )
     return JSONResponse(
         data,
         status_code=upstream.status_code,
-        headers=_relay_headers(upstream.headers, ctx.request_id),
+        headers=_relay_headers(upstream.headers, ctx.request_id, decision.headers()),
     )
 
 
 async def _stream(
-    router: Router, route: ResolvedRoute, payload: dict[str, Any], ctx: RequestContext
+    router: Router,
+    route: ResolvedRoute,
+    payload: dict[str, Any],
+    ctx: RequestContext,
+    enforcer: PolicyEnforcer,
+    pricing: PricingTable,
+    decision: AcquireDecision,
 ) -> Response:
     started = time.monotonic()
     try:
@@ -379,15 +505,17 @@ async def _stream(
             resp.headers["retry-after"] = stream.headers["retry-after"]
         return resp
 
-    headers = _relay_headers(stream.headers, ctx.request_id)
+    headers = _relay_headers(stream.headers, ctx.request_id, decision.headers())
     headers["cache-control"] = "no-cache"
     headers["x-accel-buffering"] = "no"
     media_type = stream.headers.get("content-type", "text/event-stream")
 
     async def relay() -> AsyncIterator[bytes]:
         outcome = "completed"
+        collector = _SSEUsageCollector()
         try:
             async for chunk in stream.iter_bytes():
+                collector.feed(chunk)
                 yield chunk
         except httpx.HTTPError as exc:
             # Headers are already sent, so the failure can only be signalled in-band.
@@ -396,6 +524,14 @@ async def _stream(
             yield f"data: {err.body.model_dump_json()}{chr(10)}{chr(10)}".encode()
         finally:
             await stream.close()
+            raw_usage, delta_text = collector.finish()
+            usage = normalize_usage(raw_usage, payload=payload, completion_text=delta_text)
+            cost_usd = pricing.calculate_cost_usd(
+                route.public_model, usage, upstream_model=route.upstream_model
+            )
+            enforcer.record_usage(
+                ctx.tenant_id, total_tokens=usage.total_tokens, cost_usd=cost_usd
+            )
             _log(
                 "chat.completion.stream",
                 ctx,
@@ -403,6 +539,9 @@ async def _stream(
                 status=stream.status_code,
                 outcome=outcome,
                 duration_ms=_ms(started),
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                cost_usd=cost_usd,
             )
 
     return StreamingResponse(relay(), media_type=media_type, headers=headers)
