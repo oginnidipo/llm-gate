@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -29,6 +30,8 @@ class MockUpstream:
     url: str
     requests: list[RecordedRequest] = field(default_factory=list)
     mode: str = "ok"
+    # Per-request modes consumed in order before falling back to mode.
+    script: list[str] = field(default_factory=list)
     delay_seconds: float = 0.0
     stream_gap_seconds: float = 0.05
 
@@ -96,7 +99,12 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
             if state.delay_seconds:
                 time.sleep(state.delay_seconds)
 
-            mode = state.mode
+            mode = state.script.pop(0) if state.script else state.mode
+            if mode == "400":
+                self._send_json(
+                    400, {"error": {"message": "bad param", "type": "invalid_request_error"}}
+                )
+                return
             if mode == "500":
                 self._send_json(
                     500, {"error": {"message": "internal failure", "type": "server_error"}}
@@ -158,8 +166,8 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-@pytest.fixture
-def upstream() -> Iterator[MockUpstream]:
+@contextmanager
+def serve_upstream() -> Iterator[MockUpstream]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
     state = MockUpstream(url=f"http://127.0.0.1:{server.server_address[1]}/v1")
     server.RequestHandlerClass = _handler_factory(state)
@@ -172,6 +180,12 @@ def upstream() -> Iterator[MockUpstream]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def upstream() -> Iterator[MockUpstream]:
+    with serve_upstream() as state:
+        yield state
 
 
 @pytest.fixture

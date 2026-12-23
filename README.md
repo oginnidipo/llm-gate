@@ -12,7 +12,7 @@ A gateway puts that in one place. Applications talk to one OpenAI-compatible end
 
 ## Status
 
-Milestone 2: proxy and routing core plus per-tenant budgets and sliding-window rate limits.
+Milestone 3: provider fallback and circuit breaking, on top of routing, per-tenant budgets and rate limits.
 
 Working now:
 
@@ -25,12 +25,12 @@ Working now:
 - Structured OpenAI-style errors for upstream failures, timeouts, and bad requests
 - Per-tenant rolling token and USD budgets with built-in model pricing and config overrides
 - Sliding-window request and token rate limits with `Retry-After` and `X-RateLimit-*` headers
+- Ordered provider/model fallback with a closed/open/half-open circuit breaker per target
 
 Planned, in order:
 
-1. Provider fallback with circuit breaking
-2. PII redaction at the request and response boundary
-3. OpenTelemetry GenAI traces, Prometheus metrics, and a Grafana dashboard
+1. PII redaction at the request and response boundary
+2. OpenTelemetry GenAI traces, Prometheus metrics, and a Grafana dashboard
 
 Not in scope yet: client authentication, embeddings, and the Responses API.
 
@@ -51,6 +51,7 @@ client ──HTTP──> llm-gate ──HTTP──> provider A (OpenAI-compatibl
 | `router.py` | Resolves a public model to a provider, extracts tenant and request context from headers, and dispatches upstream with `httpx.AsyncClient`. |
 | `pricing.py` | Built-in model pricing table, USD cost calculation, and fallback token estimation. |
 | `limits.py` | Thread-safe sliding-window rate limits and rolling token/USD budget enforcement. |
+| `breaker.py` | Closed/open/half-open circuit breaker. |
 | `app.py` | FastAPI routes, policy enforcement, streaming relay, and translation of upstream failures into client-facing errors. |
 | `cli.py` | `llm-gate serve` and `llm-gate validate`. |
 
@@ -110,6 +111,30 @@ routes:
 
 Provider keys are referenced by environment variable name. If a referenced variable is unset, the gateway refuses to start. A config that fails validation exits with status 2 and lists every problem it found.
 
+## Fallback and circuit breaking
+
+```yaml
+providers:
+  openai:
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    circuit_breaker: {failure_threshold: 5, cooldown_seconds: 30}
+
+routes:
+  - model: gpt-4o
+    provider: openai
+    fallbacks:                     # tried in this order
+      - provider: openrouter
+        upstream_model: openai/gpt-4o
+```
+
+- A target fails on a connection error, timeout, protocol error, non-JSON reply, 5xx, 401, 403, 408 or 429. The next target is tried. Other 4xx responses are the caller's error and are returned as they are.
+- Each provider and upstream model pair has its own breaker. `failure_threshold` consecutive failures open it. After `cooldown_seconds` one probe request is let through: success closes the circuit, failure reopens it.
+- If every target that was tried fails, the client gets the last error. If none could be tried, it gets 503 with `Retry-After`.
+- A streaming request can fail over only before the upstream starts responding. A stream that breaks midway counts against the breaker and ends with an error event.
+- A fallback is priced by its upstream model name, so add a `pricing` entry for any model without a built-in price.
+- Breaker state is in memory and per process.
+
 ## Design decisions
 
 **Pass requests through, validate only what routing needs.** The gateway checks `model`, `messages`, and `stream`, then forwards the rest of the body unchanged. New provider parameters work without a gateway release.
@@ -128,6 +153,7 @@ Provider keys are referenced by environment variable name. If a referenced varia
 | Upstream 5xx | 502 | `upstream_error` |
 | Upstream unreachable | 502 | `upstream_unavailable` |
 | Upstream timeout | 504 | `upstream_timeout` |
+| Every target's circuit is open | 503 | `circuit_open` |
 
 An upstream 401 or 403 means the gateway's own provider key was rejected. That is not something the caller can fix, so it is reported as a gateway failure. Upstream 429 responses keep their status and `Retry-After` header.
 

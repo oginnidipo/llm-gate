@@ -37,6 +37,13 @@ class ServerConfig(_Strict):
     log_level: Literal["critical", "error", "warning", "info", "debug"] = "info"
 
 
+class CircuitBreakerConfig(_Strict):
+    """When to stop sending requests to a failing upstream target."""
+
+    failure_threshold: int = Field(default=5, ge=1)
+    cooldown_seconds: float = Field(default=30.0, gt=0, le=3600)
+
+
 class ProviderConfig(_Strict):
     """An upstream OpenAI-compatible API.
 
@@ -50,6 +57,7 @@ class ProviderConfig(_Strict):
     timeout_seconds: float = Field(default=60.0, gt=0, le=600)
     connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     headers: dict[str, str] = Field(default_factory=dict)
+    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
 
     @field_validator("base_url")
     @classmethod
@@ -69,12 +77,20 @@ class ProviderConfig(_Strict):
         return value
 
 
+class FallbackConfig(_Strict):
+    """Another provider/model to try when the targets before it fail."""
+
+    provider: str = Field(min_length=1)
+    upstream_model: str | None = Field(default=None, min_length=1)
+
+
 class RouteConfig(_Strict):
     """Maps a public model name to a provider, optionally renaming the model upstream."""
 
     model: str = Field(min_length=1)
     provider: str = Field(min_length=1)
     upstream_model: str | None = Field(default=None, min_length=1)
+    fallbacks: list[FallbackConfig] = Field(default_factory=list)
 
 
 class ModelPricingConfig(_Strict):
@@ -156,6 +172,17 @@ class GatewayConfig(_Strict):
             if route.model in seen:
                 raise ValueError(f"duplicate route for model {route.model!r}")
             seen.add(route.model)
+            targets = {(route.provider, route.upstream_model or route.model)}
+            for fallback in route.fallbacks:
+                if fallback.provider not in self.providers:
+                    raise ValueError(
+                        f"route {route.model!r} falls back to unknown provider "
+                        f"{fallback.provider!r}"
+                    )
+                target = (fallback.provider, fallback.upstream_model or route.model)
+                if target in targets:
+                    raise ValueError(f"route {route.model!r} lists the same target twice")
+                targets.add(target)
         return self
 
     def route_table(self) -> dict[str, RouteConfig]:

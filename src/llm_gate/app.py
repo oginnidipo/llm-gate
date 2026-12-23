@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 import httpx
 from fastapi import FastAPI, Request
@@ -18,6 +20,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from llm_gate import __version__
+from llm_gate.breaker import Permit
 from llm_gate.config import GatewayConfig
 from llm_gate.limits import AcquireDecision, BudgetExceeded, PolicyEnforcer, RateLimitExceeded
 from llm_gate.models import (
@@ -39,10 +42,13 @@ from llm_gate.router import (
     ResolvedRoute,
     Router,
     UnknownModel,
+    UpstreamStream,
     extract_context,
 )
 
 logger = logging.getLogger("llm_gate")
+
+T = TypeVar("T")
 
 
 class _SSEUsageCollector:
@@ -223,7 +229,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with httpx.AsyncClient(transport=transport) as client:
-            app.state.router = Router(config, client, env)
+            app.state.router = Router(config, client, env, clock=clock or time.monotonic)
             yield
 
     app = FastAPI(title="llm-gate", version=__version__, lifespan=lifespan)
@@ -311,7 +317,7 @@ def create_app(
 
         router: Router = request.app.state.router
         try:
-            route = router.resolve(parsed.model)
+            candidates = router.candidates(parsed.model)
         except UnknownModel as exc:
             return _json_error(
                 404,
@@ -322,6 +328,7 @@ def create_app(
                 request_id=ctx.request_id,
             )
 
+        route = candidates[0]
         enforcer: PolicyEnforcer = request.app.state.enforcer
         pricing: PricingTable = request.app.state.pricing
         try:
@@ -364,15 +371,110 @@ def create_app(
             )
 
         if parsed.stream:
-            return await _stream(router, route, raw, ctx, enforcer, pricing, decision)
-        return await _complete(router, route, raw, ctx, enforcer, pricing, decision)
+            return await _stream(router, candidates, raw, ctx, enforcer, pricing, decision)
+        return await _complete(router, candidates, raw, ctx, enforcer, pricing, decision)
 
     return app
 
 
+@dataclass(frozen=True)
+class _Failure:
+    """One upstream attempt that did not produce a usable response."""
+
+    response: Response
+    status: int
+    error: str | None
+    upstream_status: int | None = None
+    # True when the target is at fault, so it counts against its breaker and the
+    # next target is tried. False when the request itself was rejected.
+    retryable: bool = True
+
+
+def _is_retryable_status(status: int) -> bool:
+    # 401/403 mean this provider's key is bad; another target may still work.
+    return status >= 500 or status in (401, 403, 408, 429)
+
+
+def _transport_failure(
+    exc: httpx.HTTPError, route: ResolvedRoute, ctx: RequestContext
+) -> _Failure:
+    err = _translate_transport_error(exc, route)
+    return _Failure(_upstream_error_response(err, ctx), err.status_code, err.body.error.code)
+
+
+def _status_failure(
+    status: int, body: bytes, headers: httpx.Headers, route: ResolvedRoute, ctx: RequestContext
+) -> _Failure:
+    err = _translate_upstream_status(status, body, route)
+    response = _upstream_error_response(err, ctx)
+    if "retry-after" in headers:
+        response.headers["retry-after"] = headers["retry-after"]
+    return _Failure(
+        response,
+        err.status_code,
+        err.body.error.code,
+        upstream_status=status,
+        retryable=_is_retryable_status(status),
+    )
+
+
+async def _dispatch(
+    router: Router,
+    candidates: list[ResolvedRoute],
+    ctx: RequestContext,
+    event: str,
+    attempt: Callable[[ResolvedRoute], Awaitable[T | _Failure]],
+) -> tuple[ResolvedRoute, Permit, T] | Response:
+    """Try each target in order, skipping open circuits.
+
+    Returns the first success with its unresolved breaker permit, or the error
+    response to send to the client.
+    """
+    last_failure: _Failure | None = None
+    for route in candidates:
+        breaker = router.breaker(route)
+        permit = breaker.acquire()
+        if permit is None:
+            _log(f"{event}.skipped", ctx, route, error="circuit_open")
+            continue
+        started = time.monotonic()
+        try:
+            result = await attempt(route)
+        except BaseException:
+            breaker.release(permit)
+            raise
+        if not isinstance(result, _Failure):
+            return route, permit, result
+        if result.retryable:
+            breaker.record_failure(permit)
+        else:
+            breaker.record_success(permit)
+        fields: dict[str, Any] = {"status": result.status, "error": result.error}
+        if result.upstream_status is not None:
+            fields["upstream_status"] = result.upstream_status
+        _log(
+            event, ctx, route, **fields, duration_ms=_ms(started), circuit=breaker.state.value
+        )
+        if not result.retryable:
+            return result.response
+        last_failure = result
+
+    if last_failure is not None:
+        return last_failure.response
+    wait = min(router.breaker(route).retry_after() for route in candidates)
+    return _json_error(
+        503,
+        f"no upstream is available for model {candidates[0].public_model!r}: circuit open",
+        error_type="upstream_error",
+        code="circuit_open",
+        request_id=ctx.request_id,
+        headers={"retry-after": str(max(1, math.ceil(wait)))},
+    )
+
+
 async def _complete(
     router: Router,
-    route: ResolvedRoute,
+    candidates: list[ResolvedRoute],
     payload: dict[str, Any],
     ctx: RequestContext,
     enforcer: PolicyEnforcer,
@@ -380,56 +482,36 @@ async def _complete(
     decision: AcquireDecision,
 ) -> Response:
     started = time.monotonic()
-    try:
-        upstream = await router.complete(route, payload, ctx)
-    except httpx.HTTPError as exc:
-        err = _translate_transport_error(exc, route)
-        _log(
-            "chat.completion",
-            ctx,
-            route,
-            status=err.status_code,
-            error=err.body.error.code,
-            duration_ms=_ms(started),
-        )
-        return _upstream_error_response(err, ctx)
+    async def attempt(
+        route: ResolvedRoute,
+    ) -> tuple[httpx.Response, dict[str, Any]] | _Failure:
+        try:
+            upstream = await router.complete(route, payload, ctx)
+        except httpx.HTTPError as exc:
+            return _transport_failure(exc, route, ctx)
+        if upstream.status_code >= 400:
+            return _status_failure(
+                upstream.status_code, upstream.content, upstream.headers, route, ctx
+            )
+        try:
+            data = upstream.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            err = UpstreamError(
+                502,
+                f"upstream provider {route.provider_name!r} returned a non-JSON response",
+                error_type="upstream_error",
+                code="upstream_protocol_error",
+            )
+            return _Failure(_upstream_error_response(err, ctx), 502, "upstream_protocol_error")
+        return upstream, data
 
-    if upstream.status_code >= 400:
-        err = _translate_upstream_status(upstream.status_code, upstream.content, route)
-        _log(
-            "chat.completion",
-            ctx,
-            route,
-            status=err.status_code,
-            upstream_status=upstream.status_code,
-            error=err.body.error.code,
-            duration_ms=_ms(started),
-        )
-        resp = _upstream_error_response(err, ctx)
-        if "retry-after" in upstream.headers:
-            resp.headers["retry-after"] = upstream.headers["retry-after"]
-        return resp
-
-    try:
-        data = upstream.json()
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        err = UpstreamError(
-            502,
-            f"upstream provider {route.provider_name!r} returned a non-JSON response",
-            error_type="upstream_error",
-            code="upstream_protocol_error",
-        )
-        _log(
-            "chat.completion",
-            ctx,
-            route,
-            status=502,
-            error="upstream_protocol_error",
-            duration_ms=_ms(started),
-        )
-        return _upstream_error_response(err, ctx)
+    outcome = await _dispatch(router, candidates, ctx, "chat.completion", attempt)
+    if isinstance(outcome, Response):
+        return outcome
+    route, permit, (upstream, data) = outcome
+    router.breaker(route).record_success(permit)
 
     raw_usage = Usage.from_upstream(data.get("usage"))
     usage = normalize_usage(
@@ -438,7 +520,7 @@ async def _complete(
         completion_text=extract_completion_text(data),
     )
     cost_usd = pricing.calculate_cost_usd(
-        route.public_model, usage, upstream_model=route.upstream_model
+        route.pricing_model, usage, upstream_model=route.upstream_model
     )
     enforcer.record_usage(ctx.tenant_id, total_tokens=usage.total_tokens, cost_usd=cost_usd)
 
@@ -461,7 +543,7 @@ async def _complete(
 
 async def _stream(
     router: Router,
-    route: ResolvedRoute,
+    candidates: list[ResolvedRoute],
     payload: dict[str, Any],
     ctx: RequestContext,
     enforcer: PolicyEnforcer,
@@ -469,41 +551,26 @@ async def _stream(
     decision: AcquireDecision,
 ) -> Response:
     started = time.monotonic()
-    try:
-        stream = await router.open_stream(route, payload, ctx)
-    except httpx.HTTPError as exc:
-        err = _translate_transport_error(exc, route)
-        _log(
-            "chat.completion.stream",
-            ctx,
-            route,
-            status=err.status_code,
-            error=err.body.error.code,
-            duration_ms=_ms(started),
-        )
-        return _upstream_error_response(err, ctx)
-
-    if stream.status_code >= 400:
+    async def attempt(route: ResolvedRoute) -> UpstreamStream | _Failure:
+        try:
+            stream = await router.open_stream(route, payload, ctx)
+        except httpx.HTTPError as exc:
+            return _transport_failure(exc, route, ctx)
+        if stream.status_code < 400:
+            return stream
         try:
             body = await stream.read()
         except httpx.HTTPError:
             body = b""
         finally:
             await stream.close()
-        err = _translate_upstream_status(stream.status_code, body, route)
-        _log(
-            "chat.completion.stream",
-            ctx,
-            route,
-            status=err.status_code,
-            upstream_status=stream.status_code,
-            error=err.body.error.code,
-            duration_ms=_ms(started),
-        )
-        resp = _upstream_error_response(err, ctx)
-        if "retry-after" in stream.headers:
-            resp.headers["retry-after"] = stream.headers["retry-after"]
-        return resp
+        return _status_failure(stream.status_code, body, stream.headers, route, ctx)
+
+    result = await _dispatch(router, candidates, ctx, "chat.completion.stream", attempt)
+    if isinstance(result, Response):
+        return result
+    route, permit, stream = result
+    breaker = router.breaker(route)
 
     headers = _relay_headers(stream.headers, ctx.request_id, decision.headers())
     headers["cache-control"] = "no-cache"
@@ -511,23 +578,29 @@ async def _stream(
     media_type = stream.headers.get("content-type", "text/event-stream")
 
     async def relay() -> AsyncIterator[bytes]:
-        outcome = "completed"
+        outcome = "client_disconnected"
         collector = _SSEUsageCollector()
         try:
             async for chunk in stream.iter_bytes():
                 collector.feed(chunk)
                 yield chunk
+            outcome = "completed"
+            breaker.record_success(permit)
         except httpx.HTTPError as exc:
             # Headers are already sent, so the failure can only be signalled in-band.
+            # No fallback here: part of this response has already reached the client.
             outcome = type(exc).__name__
+            breaker.record_failure(permit)
             err = _translate_transport_error(exc, route)
             yield f"data: {err.body.model_dump_json()}{chr(10)}{chr(10)}".encode()
         finally:
+            if outcome == "client_disconnected":
+                breaker.release(permit)
             await stream.close()
             raw_usage, delta_text = collector.finish()
             usage = normalize_usage(raw_usage, payload=payload, completion_text=delta_text)
             cost_usd = pricing.calculate_cost_usd(
-                route.public_model, usage, upstream_model=route.upstream_model
+                route.pricing_model, usage, upstream_model=route.upstream_model
             )
             enforcer.record_usage(
                 ctx.tenant_id, total_tokens=usage.total_tokens, cost_usd=cost_usd

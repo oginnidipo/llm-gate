@@ -14,6 +14,10 @@ providers:
     api_key_env: OPENAI_API_KEY
     timeout_seconds: 60
     connect_timeout_seconds: 5
+    # Stop calling a failing target for a while. These are the defaults.
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown_seconds: 30
 
   # Any OpenAI-compatible endpoint works: Azure-hosted gateways, vLLM, Ollama, etc.
   local-vllm:
@@ -33,6 +37,12 @@ routes:
     provider: openai
   - model: gpt-4o
     provider: openai
+    # Tried in order when the targets above them fail or have an open circuit.
+    fallbacks:
+      - provider: openrouter
+        upstream_model: openai/gpt-4o
+      - provider: local-vllm
+        upstream_model: meta-llama/Llama-3.1-8B-Instruct
   - model: llama-3.1-8b
     provider: local-vllm
     upstream_model: meta-llama/Llama-3.1-8B-Instruct

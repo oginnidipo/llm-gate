@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 
 import httpx
 
+from llm_gate.breaker import CircuitBreaker
 from llm_gate.config import GatewayConfig, ProviderConfig, RouteConfig, provider_api_key
 
 TENANT_HEADER = "x-tenant-id"
@@ -48,6 +50,12 @@ class ResolvedRoute:
     upstream_model: str
     provider_name: str
     provider: ProviderConfig
+    is_fallback: bool = False
+
+    @property
+    def pricing_model(self) -> str:
+        """A fallback may be a different model, so price what actually served the request."""
+        return self.upstream_model if self.is_fallback else self.public_model
 
 
 @dataclass
@@ -93,11 +101,15 @@ class Router:
         config: GatewayConfig,
         client: httpx.AsyncClient,
         environ: Mapping[str, str],
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config = config
         self._routes = config.route_table()
         self._client = client
         self._environ = environ
+        self._clock = clock
+        self._breakers: dict[tuple[str, str], CircuitBreaker] = {}
 
     @property
     def config(self) -> GatewayConfig:
@@ -106,16 +118,36 @@ class Router:
     def routes(self) -> list[RouteConfig]:
         return list(self._config.routes)
 
-    def resolve(self, model: str) -> ResolvedRoute:
+    def candidates(self, model: str) -> list[ResolvedRoute]:
+        """The primary target for a model followed by its fallbacks, in configured order."""
         route = self._routes.get(model)
         if route is None:
             raise UnknownModel(model)
-        return ResolvedRoute(
-            public_model=route.model,
-            upstream_model=route.upstream_model or route.model,
-            provider_name=route.provider,
-            provider=self._config.providers[route.provider],
-        )
+        return [
+            ResolvedRoute(
+                public_model=route.model,
+                upstream_model=target.upstream_model or route.model,
+                provider_name=target.provider,
+                provider=self._config.providers[target.provider],
+                is_fallback=index > 0,
+            )
+            for index, target in enumerate([route, *route.fallbacks])
+        ]
+
+    def resolve(self, model: str) -> ResolvedRoute:
+        """The primary target for a model."""
+        return self.candidates(model)[0]
+
+    def breaker(self, route: ResolvedRoute) -> CircuitBreaker:
+        """One breaker per provider and upstream model, shared by every route that uses it."""
+        key = (route.provider_name, route.upstream_model)
+        breaker = self._breakers.get(key)
+        if breaker is None:
+            settings = route.provider.circuit_breaker
+            breaker = self._breakers[key] = CircuitBreaker(
+                settings.failure_threshold, settings.cooldown_seconds, self._clock
+            )
+        return breaker
 
     def upstream_headers(self, route: ResolvedRoute, ctx: RequestContext) -> dict[str, str]:
         headers = {
