@@ -34,6 +34,8 @@ class MockUpstream:
     script: list[str] = field(default_factory=list)
     delay_seconds: float = 0.0
     stream_gap_seconds: float = 0.05
+    # Assistant text to answer with instead of the default, streamed in small pieces.
+    reply: str | None = None
 
     @property
     def last(self) -> RecordedRequest:
@@ -105,6 +107,10 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
                     400, {"error": {"message": "bad param", "type": "invalid_request_error"}}
                 )
                 return
+            if mode == "400-echo":
+                message = "bad value: jane@example.com"
+                self._send_json(400, {"error": {"message": message}})
+                return
             if mode == "500":
                 self._send_json(
                     500, {"error": {"message": "internal failure", "type": "server_error"}}
@@ -132,7 +138,10 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
             if body.get("stream"):
                 self._stream(model, mode)
                 return
-            self._send_json(200, _completion(model))
+            completion = _completion(model)
+            if state.reply is not None:
+                completion["choices"][0]["message"]["content"] = state.reply
+            self._send_json(200, completion)
 
         def _stream(self, model: str, mode: str) -> None:
             self.send_response(200)
@@ -145,10 +154,13 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(f"{len(data):X}".encode() + CRLF + data + CRLF)
                 self.wfile.flush()
 
+            text = state.reply
+            parts = ["hel", "lo"]
+            if text is not None:
+                parts = [text[i : i + 3] for i in range(0, len(text), 3)]
             pieces = [
                 _chunk(model, {"role": "assistant", "content": ""}),
-                _chunk(model, {"content": "hel"}),
-                _chunk(model, {"content": "lo"}),
+                *[_chunk(model, {"content": part}) for part in parts],
                 _chunk(model, {}, "stop"),
             ]
             for i, piece in enumerate(pieces):
@@ -158,7 +170,7 @@ def _handler_factory(state: MockUpstream) -> type[BaseHTTPRequestHandler]:
                     self.close_connection = True
                     self.connection.shutdown(socket.SHUT_RDWR)
                     return
-                time.sleep(state.stream_gap_seconds)
+                time.sleep(state.stream_gap_seconds if text is None else 0)
             write_chunk("data: [DONE]" + NL + NL)
             self.wfile.write(b"0" + CRLF + CRLF)
             self.wfile.flush()

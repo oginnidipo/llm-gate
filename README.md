@@ -8,11 +8,11 @@ An OpenAI-compatible AI gateway proxy. Clients keep calling `/v1/chat/completion
 
 Once more than one team calls more than one model provider, every application ends up holding provider keys, provider URLs, and its own retry logic. Moving a workload from one model to another means changing application code. There is no single place to see which tenant sent which request, or to enforce a budget.
 
-A gateway puts that in one place. Applications talk to one OpenAI-compatible endpoint and address models by a stable public name. The gateway owns provider credentials, routing, and, in later milestones, budgets, fallback, redaction, and telemetry.
+A gateway puts that in one place. Applications talk to one OpenAI-compatible endpoint and address models by a stable public name. The gateway owns provider credentials, routing, budgets, fallback, redaction, and telemetry.
 
 ## Status
 
-Milestone 3: provider fallback and circuit breaking, on top of routing, per-tenant budgets and rate limits.
+Milestone 4: PII redaction, tracing and metrics, on top of routing, per-tenant budgets, rate limits and fallback.
 
 Working now:
 
@@ -26,11 +26,8 @@ Working now:
 - Per-tenant rolling token and USD budgets with built-in model pricing and config overrides
 - Sliding-window request and token rate limits with `Retry-After` and `X-RateLimit-*` headers
 - Ordered provider/model fallback with a closed/open/half-open circuit breaker per target
-
-Planned, in order:
-
-1. PII redaction at the request and response boundary
-2. OpenTelemetry GenAI traces, Prometheus metrics, and a Grafana dashboard
+- Per-route PII and secret redaction of requests and responses, streaming included
+- OpenTelemetry GenAI spans over OTLP/HTTP, Prometheus metrics at `/metrics`, and a Grafana dashboard
 
 Not in scope yet: client authentication, embeddings, and the Responses API.
 
@@ -52,6 +49,9 @@ client ──HTTP──> llm-gate ──HTTP──> provider A (OpenAI-compatibl
 | `pricing.py` | Built-in model pricing table, USD cost calculation, and fallback token estimation. |
 | `limits.py` | Thread-safe sliding-window rate limits and rolling token/USD budget enforcement. |
 | `breaker.py` | Closed/open/half-open circuit breaker. |
+| `redaction.py` | Patterns, JSON body redaction, and holdback buffering for streamed text. |
+| `sse.py` | Rewrites streamed events so that relayed text is redacted. |
+| `telemetry.py` | Prometheus metrics and OpenTelemetry GenAI spans. |
 | `app.py` | FastAPI routes, policy enforcement, streaming relay, and translation of upstream failures into client-facing errors. |
 | `cli.py` | `llm-gate serve` and `llm-gate validate`. |
 
@@ -135,6 +135,75 @@ routes:
 - A fallback is priced by its upstream model name, so add a `pricing` entry for any model without a built-in price.
 - Breaker state is in memory and per process.
 
+## Redaction
+
+```yaml
+redaction:                      # default for every route
+  entities: [email, phone, ssn, api_key, bearer_token, credit_card]
+  request: true                 # before the body is sent upstream
+  response: true                # before the reply reaches the client
+
+routes:
+  - model: internal-model
+    provider: local-vllm
+    redaction:                  # replaces the default for this route
+      entities: []
+```
+
+Redaction is off unless a `redaction` block is present. Inside a block, `entities` defaults to all six and both directions default to on. Fallback targets use the route's setting. Matches become `[REDACTED:<entity>]`.
+
+| Entity | What matches |
+|--------|--------------|
+| `email` | `name@domain.tld` |
+| `phone` | North American numbers written with separators, and `+` prefixed international numbers |
+| `ssn` | `123-45-6789` with hyphens |
+| `api_key` | Keys with a known shape: `sk-`, Stripe, AWS access key ID, GitHub, Google, Slack, and JWTs |
+| `bearer_token` | The token after `Bearer`, 16 characters or more |
+| `credit_card` | 13 to 19 digits, optionally spaced or hyphenated, that pass the Luhn check |
+
+Every string value in the request body is scanned, including tool call arguments. In responses the same applies, as does the upstream's error message.
+
+**Streaming.** A secret can be split across chunks, so text is released only up to a point that no pattern can cross: a newline, most punctuation, a non-ASCII character, or a space that does not follow a digit, `)` or `Bearer`. Each choice and each tool call is buffered separately. The client therefore sees text slightly later than the upstream produced it. A run of more than 16 KiB with no such point is replaced by `[REDACTED:unscannable]`. If the upstream stream breaks, held text is dropped.
+
+**Limits.** This is pattern matching, not classification. Treat it as a safety net, not a compliance control.
+
+- Names, addresses, other national IDs, SSNs without hyphens and unprefixed secrets are not detected.
+- Obfuscated values (spelled out, encoded, or split across separate messages or fields) are not detected. Digit strings that happen to look like a phone or card number are redacted.
+- Object keys, numbers (as opposed to strings), data URLs, audio payloads and fields named `id`, `model`, `object`, `role`, `type` or `system_fingerprint` are not inspected.
+- Request headers are not inspected. Only the request ID is forwarded upstream.
+- When response redaction is on, `logprobs` are returned as `null`.
+
+## Observability
+
+`GET /metrics` serves Prometheus text format. Like the rest of the gateway it has no authentication, so do not expose it publicly.
+
+| Metric | Labels |
+|--------|--------|
+| `tokens_total` | `tenant`, `model`, `provider`, `type` (`input`, `output`) |
+| `cost_usd_total` | `tenant`, `model`, `provider` |
+| `ttft_seconds` (histogram, streaming only) | `model`, `provider` |
+| `fallback_total` (requests answered by a fallback) | `model`, `provider` |
+| `budget_rejections_total` | `tenant`, `dimension` |
+
+`model` is the public route name and `provider` is the configured provider name. `tenant` is a tenant listed under `tenants`, `default` when the header is absent, or `other`, so client-chosen IDs cannot create new series. Counters are per process and reset on restart. Cost is zero for a model with no price. Token counts are estimated when the upstream reports no usage.
+
+**Traces.** Each upstream attempt is one `CLIENT` span named `chat <upstream model>` with `gen_ai.*` attributes (operation, provider, request and response model, finish reasons, input and output tokens). A failed attempt and the fallback that follows are separate spans, joined to the caller's trace if it sends `traceparent`. The gateway does not send `traceparent` upstream. Rejected requests make no upstream attempt and no span. Spans are exported only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+Neither metrics, spans nor the gateway's logs record prompt or completion text. Spans do carry the tenant ID as sent.
+
+**Dashboard.** [`dashboards/llm-gate.json`](dashboards/llm-gate.json) picks its Prometheus datasource with a `datasource` variable, the convention used by [k8s-observability-stack](https://github.com/oginnidipo/k8s-observability-stack). To load it into that stack's Grafana, create a labelled ConfigMap for the dashboard sidecar:
+
+```bash
+kubectl -n monitoring create configmap llm-gate-dashboard --from-file=dashboards/llm-gate.json
+kubectl -n monitoring label configmap llm-gate-dashboard grafana_dashboard=1
+```
+
+You can also copy the file into the chart's `files/dashboards/` directory. Prometheus still needs a scrape job or `ServiceMonitor` pointing at `/metrics`; neither repository ships one. The stack's collector currently only logs the traces it receives.
+
 ## Design decisions
 
 **Pass requests through, validate only what routing needs.** The gateway checks `model`, `messages`, and `stream`, then forwards the rest of the body unchanged. New provider parameters work without a gateway release.
@@ -157,7 +226,7 @@ routes:
 
 An upstream 401 or 403 means the gateway's own provider key was rejected. That is not something the caller can fix, so it is reported as a gateway failure. Upstream 429 responses keep their status and `Retry-After` header.
 
-**Streaming is relayed as bytes.** Chunks are forwarded as they arrive, without re-framing. If the upstream fails before sending headers, the client gets a normal JSON error. If the stream breaks after headers are sent, the status can no longer change, so the gateway writes a final `data:` event carrying the error envelope and closes the stream.
+**Streaming is relayed as bytes.** Without response redaction, chunks are forwarded as they arrive, without re-framing. With it, events are parsed and re-serialised. If the upstream fails before sending headers, the client gets a normal JSON error. If the stream breaks after headers are sent, the status can no longer change, so the gateway writes a final `data:` event carrying the error envelope and closes the stream.
 
 **Client credentials are not forwarded.** The gateway replaces the `Authorization` header with the provider key for the selected route. `X-Tenant-Id` stays at the gateway and is not sent upstream.
 

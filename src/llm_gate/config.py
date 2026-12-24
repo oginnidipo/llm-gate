@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from llm_gate.redaction import Entity
+
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TENANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -84,6 +86,14 @@ class FallbackConfig(_Strict):
     upstream_model: str | None = Field(default=None, min_length=1)
 
 
+class RedactionConfig(_Strict):
+    """Which entities to redact, and in which direction."""
+
+    entities: list[Entity] = Field(default_factory=lambda: list(Entity))
+    request: bool = True
+    response: bool = True
+
+
 class RouteConfig(_Strict):
     """Maps a public model name to a provider, optionally renaming the model upstream."""
 
@@ -91,6 +101,7 @@ class RouteConfig(_Strict):
     provider: str = Field(min_length=1)
     upstream_model: str | None = Field(default=None, min_length=1)
     fallbacks: list[FallbackConfig] = Field(default_factory=list)
+    redaction: RedactionConfig | None = None
 
 
 class ModelPricingConfig(_Strict):
@@ -142,6 +153,7 @@ class GatewayConfig(_Strict):
     pricing: dict[str, ModelPricingConfig] = Field(default_factory=dict)
     tenants: dict[str, TenantPolicyConfig] = Field(default_factory=dict)
     default_tenant_policy: TenantPolicyConfig | None = None
+    redaction: RedactionConfig | None = None
 
     @field_validator("providers")
     @classmethod
@@ -187,6 +199,13 @@ class GatewayConfig(_Strict):
 
     def route_table(self) -> dict[str, RouteConfig]:
         return {route.model: route for route in self.routes}
+
+    def redaction_for_model(self, model: str) -> RedactionConfig | None:
+        """A route's own redaction block replaces the gateway-wide one."""
+        route = self.route_table().get(model)
+        if route is not None and route.redaction is not None:
+            return route.redaction
+        return self.redaction
 
     def policy_for_tenant(self, tenant_id: str | None) -> TenantPolicyConfig | None:
         key = tenant_id or "default"

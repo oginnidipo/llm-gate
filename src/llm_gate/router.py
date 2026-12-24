@@ -73,7 +73,8 @@ class UpstreamStream:
         return self.response.headers
 
     def iter_bytes(self) -> AsyncIterator[bytes]:
-        return self.response.aiter_raw()
+        # Decoded, so that a compressing upstream can still be inspected.
+        return self.response.aiter_bytes()
 
     async def read(self) -> bytes:
         return await self.response.aread()

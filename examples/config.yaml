@@ -46,9 +46,20 @@ routes:
   - model: llama-3.1-8b
     provider: local-vllm
     upstream_model: meta-llama/Llama-3.1-8B-Instruct
+    # A route block replaces the one above. An empty list turns redaction off.
+    redaction:
+      entities: []
   - model: claude-sonnet
     provider: openrouter
     upstream_model: anthropic/claude-sonnet-4
+
+# PII and secret redaction, applied to every route that has no redaction block of
+# its own. Remove this to turn redaction off. Omitted keys default to every
+# entity in both directions.
+redaction:
+  entities: [email, phone, ssn, api_key, bearer_token, credit_card]
+  request: true
+  response: true
 
 # Optional per-model pricing overrides (USD per 1M tokens). Built-in defaults
 # exist for common OpenAI and Anthropic models.
