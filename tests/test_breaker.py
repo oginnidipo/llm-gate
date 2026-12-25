@@ -1,16 +1,9 @@
 from llm_gate.breaker import BreakerState, CircuitBreaker
+from mock_upstream import FakeClock
 
 
-class Clock:
-    def __init__(self) -> None:
-        self.now = 100.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-def make(threshold: int = 3) -> tuple[CircuitBreaker, Clock]:
-    clock = Clock()
+def make(threshold: int = 3) -> tuple[CircuitBreaker, FakeClock]:
+    clock = FakeClock()
     return CircuitBreaker(threshold, 30.0, clock), clock
 
 

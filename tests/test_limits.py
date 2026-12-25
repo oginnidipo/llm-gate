@@ -11,17 +11,7 @@ from llm_gate.config import ModelPricingConfig, parse_config
 from llm_gate.limits import BudgetExceeded, PolicyEnforcer, RateLimitExceeded
 from llm_gate.models import Usage
 from llm_gate.pricing import PricingTable, estimate_prompt_tokens, normalize_usage
-
-
-class FakeClock:
-    def __init__(self, start: float = 1000.0) -> None:
-        self.now = start
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
+from mock_upstream import FakeClock
 
 
 def _config(**extra: Any) -> Any:

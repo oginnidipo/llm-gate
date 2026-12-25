@@ -17,15 +17,7 @@ import uvicorn
 
 from llm_gate.app import create_app
 from llm_gate.config import ConfigError, parse_config
-from mock_upstream import MockUpstream, serve_upstream
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def __call__(self) -> float:
-        return self.now
+from mock_upstream import FakeClock, MockUpstream, serve_upstream
 
 
 @dataclass
@@ -34,7 +26,7 @@ class Gateway:
     a: MockUpstream
     b: MockUpstream
     c: MockUpstream
-    clock: Clock
+    clock: FakeClock
 
     async def chat(self, model: str = "chain", **extra: Any) -> httpx.Response:
         body = {"model": model, "messages": [{"role": "user", "content": "hi"}], **extra}
@@ -101,7 +93,7 @@ async def running(app: Any) -> AsyncIterator[httpx.AsyncClient]:
 
 @pytest.fixture
 async def gw(mocks: list[MockUpstream], closed_port: int) -> AsyncIterator[Gateway]:
-    clock = Clock()
+    clock = FakeClock()
     config = config_for([m.url for m in mocks], closed_port)
     async with running(create_app(config, environ={}, clock=clock)) as client:
         yield Gateway(client, *mocks, clock=clock)

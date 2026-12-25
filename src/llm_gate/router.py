@@ -11,16 +11,15 @@ from dataclasses import dataclass
 import httpx
 
 from llm_gate.breaker import CircuitBreaker
-from llm_gate.config import GatewayConfig, ProviderConfig, RouteConfig, provider_api_key
+from llm_gate.config import TENANT_ID, GatewayConfig, ProviderConfig, RouteConfig, provider_api_key
 
 TENANT_HEADER = "x-tenant-id"
 REQUEST_ID_HEADER = "x-request-id"
 
-_TENANT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 # Response headers that are safe and useful to relay from the upstream.
-RELAYED_RESPONSE_HEADERS = ("retry-after", "x-request-id")
+RELAYED_RESPONSE_HEADERS = ("retry-after",)
 
 
 class InvalidHeader(Exception):
@@ -86,7 +85,7 @@ class UpstreamStream:
 def extract_context(headers: Mapping[str, str]) -> RequestContext:
     """Read tenant and request IDs from headers. Malformed values are rejected, not dropped."""
     tenant = headers.get(TENANT_HEADER)
-    if tenant is not None and not _TENANT_ID.match(tenant):
+    if tenant is not None and not TENANT_ID.match(tenant):
         raise InvalidHeader(TENANT_HEADER, f"invalid {TENANT_HEADER} header")
 
     request_id = headers.get(REQUEST_ID_HEADER)
