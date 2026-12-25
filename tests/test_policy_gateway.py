@@ -12,30 +12,7 @@ import pytest
 
 from llm_gate.app import create_app
 from llm_gate.config import parse_config
-
-
-class FakeClock:
-    def __init__(self, start: float = 1000.0) -> None:
-        self.now = start
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
-
-class _AsyncBytesStream(httpx.AsyncByteStream):
-    def __init__(self, chunks: list[bytes]) -> None:
-        self._chunks = chunks
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for chunk in self._chunks:
-            yield chunk
-
-    async def aclose(self) -> None:
-        pass
+from mock_upstream import FakeClock, _chunk, _completion
 
 
 class MockUpstreamTransport(httpx.AsyncBaseTransport):
@@ -56,63 +33,21 @@ class MockUpstreamTransport(httpx.AsyncBaseTransport):
         model = body.get("model", "fast")
 
         if body.get("stream"):
-            chunks = [
-                json.dumps(
-                    {
-                        "id": "chatcmpl-stream",
-                        "object": "chat.completion.chunk",
-                        "created": 1_700_000_000,
-                        "model": model,
-                        "choices": [
-                            {"index": 0, "delta": {"content": "hello "}, "finish_reason": None}
-                        ],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "id": "chatcmpl-stream",
-                        "object": "chat.completion.chunk",
-                        "created": 1_700_000_000,
-                        "model": model,
-                        "choices": [
-                            {"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}
-                        ],
-                    }
-                ),
+            events = [
+                _chunk(model, {"content": "hello "}),
+                _chunk(model, {"content": "world"}, "stop"),
             ]
             if self.stream_include_usage and self.usage is not None:
-                chunks.append(
-                    json.dumps(
-                        {
-                            "id": "chatcmpl-stream",
-                            "object": "chat.completion.chunk",
-                            "created": 1_700_000_000,
-                            "model": model,
-                            "choices": [],
-                            "usage": self.usage,
-                        }
-                    )
-                )
-            raw_chunks = [f"data: {c}\n\n".encode() for c in chunks] + [b"data: [DONE]\n\n"]
+                events.append(f"data: {json.dumps({'choices': [], 'usage': self.usage})}\n\n")
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
-                stream=_AsyncBytesStream(raw_chunks),
+                content="".join([*events, "data: [DONE]\n\n"]).encode(),
             )
 
-        payload: dict[str, Any] = {
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "created": 1_700_000_000,
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "hello world from upstream"},
-                    "finish_reason": "stop",
-                }
-            ],
-        }
+        payload = _completion(model)
+        payload["choices"][0]["message"]["content"] = "hello world from upstream"
+        del payload["usage"]
         if self.usage is not None:
             payload["usage"] = self.usage
         return httpx.Response(200, json=payload)

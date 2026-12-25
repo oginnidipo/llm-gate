@@ -1,8 +1,7 @@
 """OpenAI-compatible request, response, usage, and error shapes.
 
 Requests allow extra fields so provider-specific parameters pass through
-unchanged. Responses are relayed as the upstream returned them; the typed
-response models describe that contract and are used to validate it in tests.
+unchanged. Responses are relayed as the upstream returned them.
 """
 
 from __future__ import annotations

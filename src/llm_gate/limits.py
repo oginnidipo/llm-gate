@@ -8,7 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from llm_gate.config import GatewayConfig
 
@@ -97,15 +97,11 @@ class AcquireDecision:
         if self.request_limit is not None and self.request_remaining is not None:
             out["x-ratelimit-limit-requests"] = str(self.request_limit)
             out["x-ratelimit-remaining-requests"] = str(self.request_remaining)
-            if self.request_reset_seconds is not None:
-                out["x-ratelimit-reset-requests"] = str(
-                    max(1, math.ceil(self.request_reset_seconds))
-                )
+            out["x-ratelimit-reset-requests"] = str(max(1, math.ceil(self.request_reset_seconds)))
         if self.token_limit is not None and self.token_remaining is not None:
             out["x-ratelimit-limit-tokens"] = str(self.token_limit)
             out["x-ratelimit-remaining-tokens"] = str(self.token_remaining)
-            if self.token_reset_seconds is not None:
-                out["x-ratelimit-reset-tokens"] = str(max(1, math.ceil(self.token_reset_seconds)))
+            out["x-ratelimit-reset-tokens"] = str(max(1, math.ceil(self.token_reset_seconds)))
         return out
 
 
@@ -154,12 +150,7 @@ class PolicyEnforcer:
             events.popleft()
 
     @staticmethod
-    def _prune_token_rate(events: deque[tuple[float, int]], cutoff: float) -> None:
-        while events and events[0][0] <= cutoff:
-            events.popleft()
-
-    @staticmethod
-    def _prune_budget(events: deque[tuple[float, int, float]], cutoff: float) -> None:
+    def _prune_events(events: deque[Any], cutoff: float) -> None:
         while events and events[0][0] <= cutoff:
             events.popleft()
 
@@ -182,7 +173,7 @@ class PolicyEnforcer:
             # 1. Check rolling-window budgets first so budget rejections don't burn rate slots.
             if policy.budget is not None:
                 budget = policy.budget
-                self._prune_budget(state.budget_events, now - budget.window_seconds)
+                self._prune_events(state.budget_events, now - budget.window_seconds)
                 used_tokens = sum(tokens for _, tokens, _ in state.budget_events)
                 used_usd = sum(cost for _, _, cost in state.budget_events)
 
@@ -223,7 +214,7 @@ class PolicyEnforcer:
                 cutoff = now - rl.window_seconds
 
                 if rl.tokens is not None:
-                    self._prune_token_rate(state.token_rate_events, cutoff)
+                    self._prune_events(state.token_rate_events, cutoff)
                     used_rate_tokens = sum(tokens for _, tokens in state.token_rate_events)
                     if used_rate_tokens >= rl.tokens:
                         oldest = state.token_rate_events[0][0] if state.token_rate_events else now
@@ -290,14 +281,14 @@ class PolicyEnforcer:
             state = self._state(effective_tenant)
 
             if policy.rate_limit is not None and policy.rate_limit.tokens is not None:
-                self._prune_token_rate(
+                self._prune_events(
                     state.token_rate_events, now - policy.rate_limit.window_seconds
                 )
                 if tokens > 0:
                     state.token_rate_events.append((now, tokens))
 
             if policy.budget is not None:
-                self._prune_budget(state.budget_events, now - policy.budget.window_seconds)
+                self._prune_events(state.budget_events, now - policy.budget.window_seconds)
                 if tokens > 0 or cost > 0:
                     state.budget_events.append((now, tokens, cost))
 
@@ -319,9 +310,9 @@ class PolicyEnforcer:
             if policy.rate_limit is not None:
                 cutoff = now - policy.rate_limit.window_seconds
                 self._prune_requests(state.request_timestamps, cutoff)
-                self._prune_token_rate(state.token_rate_events, cutoff)
+                self._prune_events(state.token_rate_events, cutoff)
             if policy.budget is not None:
-                self._prune_budget(state.budget_events, now - policy.budget.window_seconds)
+                self._prune_events(state.budget_events, now - policy.budget.window_seconds)
             return TenantUsageSnapshot(
                 tenant_id=effective_tenant,
                 window_requests=len(state.request_timestamps),

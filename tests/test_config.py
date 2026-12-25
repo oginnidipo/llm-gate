@@ -58,24 +58,9 @@ def test_example_config_is_valid() -> None:
         ),
         (VALID.replace("routes:", "routez:"), "routes"),
         (VALID.replace("  local:", "  local:" + chr(10) + "    retriez: 3"), "retriez"),
-        (
-            VALID
-            + "providers:"
-            + chr(10)
-            + "  x:"
-            + chr(10)
-            + "    base_url: http://x/v1"
-            + chr(10),
-            "duplicate key",
-        ),
+        (VALID + "providers:\n  x:\n    base_url: http://x/v1\n", "duplicate key"),
         ("- just" + chr(10) + "- a list" + chr(10), "top level must be a mapping"),
         ("providers: [unclosed" + chr(10), "invalid YAML"),
-        (
-            VALID.replace(
-                "base_url: https", "timeout_seconds: -1," + chr(10) + "    base_url: https", 1
-            ),
-            "timeout_seconds",
-        ),
         ("providers: {}" + chr(10) + "routes: []" + chr(10), "at least 1"),
     ],
 )
@@ -103,9 +88,7 @@ def test_missing_file_is_rejected(tmp_path: Path) -> None:
 
 
 def test_invalid_timeout_is_rejected(tmp_path: Path) -> None:
-    text = VALID.replace(
-        "  local:" + chr(10), "  local:" + chr(10) + "    timeout_seconds: 0" + chr(10)
-    )
+    text = VALID.replace("  local:\n", "  local:\n    timeout_seconds: 0\n")
     with pytest.raises(ConfigError, match="timeout_seconds"):
         load_config(write(tmp_path, text), environ=ENV)
 

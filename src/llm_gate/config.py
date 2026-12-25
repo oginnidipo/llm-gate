@@ -21,8 +21,7 @@ from llm_gate.redaction import Entity
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_TENANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-NL = chr(10)
+TENANT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 class ConfigError(Exception):
@@ -169,7 +168,7 @@ class GatewayConfig(_Strict):
         cls, value: dict[str, TenantPolicyConfig]
     ) -> dict[str, TenantPolicyConfig]:
         for name in value:
-            if not _TENANT_NAME.match(name):
+            if not TENANT_ID.match(name):
                 raise ValueError(f"invalid tenant name {name!r}")
         return value
 
@@ -238,7 +237,7 @@ def _format_validation_error(exc: ValidationError) -> str:
     for err in exc.errors():
         loc = ".".join(str(part) for part in err["loc"]) or "<root>"
         lines.append(f"  {loc}: {err['msg']}")
-    return NL.join(lines)
+    return "\n".join(lines)
 
 
 def parse_config(data: Any, *, source: str = "<config>") -> GatewayConfig:
@@ -248,7 +247,7 @@ def parse_config(data: Any, *, source: str = "<config>") -> GatewayConfig:
         return GatewayConfig.model_validate(dict(data))
     except ValidationError as exc:
         raise ConfigError(
-            f"{source}: invalid configuration{NL}{_format_validation_error(exc)}"
+            f"{source}: invalid configuration\n{_format_validation_error(exc)}"
         ) from exc
 
 
@@ -261,7 +260,7 @@ def check_credentials(
         if provider.api_key_env is not None and not environ.get(provider.api_key_env)
     ]
     if missing:
-        raise ConfigError(f"{source}: missing provider credentials{NL}" + NL.join(missing))
+        raise ConfigError(f"{source}: missing provider credentials\n" + "\n".join(missing))
 
 
 def load_config(path: str | Path, *, environ: Mapping[str, str] | None = None) -> GatewayConfig:

@@ -14,7 +14,6 @@ from typing import Any, TypeVar
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry.sdk.trace import TracerProvider
 from prometheus_client import CONTENT_TYPE_LATEST
@@ -146,25 +145,22 @@ def _json_error(
 def _relay_headers(
     upstream: httpx.Headers,
     request_id: str,
-    extra: Mapping[str, str] | None = None,
+    extra: Mapping[str, str],
 ) -> dict[str, str]:
     headers = {name: upstream[name] for name in RELAYED_RESPONSE_HEADERS if name in upstream}
-    if extra:
-        for k, v in extra.items():
-            headers.setdefault(k, v)
+    headers.update(extra)
     headers[REQUEST_ID_HEADER] = request_id
     return headers
 
 
-def _log(event: str, ctx: RequestContext, route: ResolvedRoute | None, **fields: Any) -> None:
+def _log(event: str, ctx: RequestContext, route: ResolvedRoute, **fields: Any) -> None:
     record = {
         "event": event,
         "request_id": ctx.request_id,
         "tenant_id": ctx.tenant_id,
+        "model": route.public_model,
+        "provider": route.provider_name,
     }
-    if route is not None:
-        record["model"] = route.public_model
-        record["provider"] = route.provider_name
     record.update(fields)
     logger.info(json.dumps(record, separators=(",", ":")))
 
@@ -273,10 +269,14 @@ def create_app(
     app.state.pricing = PricingTable(config.pricing)
     app.state.metrics = Metrics(config)
 
-    @app.exception_handler(RequestValidationError)
-    async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    @app.exception_handler(InvalidHeader)
+    async def _invalid_header(_: Request, exc: InvalidHeader) -> JSONResponse:
         return _json_error(
-            400, str(exc), error_type="invalid_request_error", code="invalid_request"
+            400,
+            exc.message,
+            error_type="invalid_request_error",
+            code="invalid_header",
+            param=exc.header,
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -294,16 +294,7 @@ def create_app(
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> Response:
-        try:
-            ctx = extract_context(request.headers)
-        except InvalidHeader as exc:
-            return _json_error(
-                400,
-                exc.message,
-                error_type="invalid_request_error",
-                code="invalid_header",
-                param=exc.header,
-            )
+        ctx = extract_context(request.headers)
         router: Router = request.app.state.router
         models = ModelList(
             data=[ModelCard(id=r.model, owned_by=r.provider) for r in router.routes()]
@@ -312,16 +303,7 @@ def create_app(
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
-        try:
-            ctx = extract_context(request.headers)
-        except InvalidHeader as exc:
-            return _json_error(
-                400,
-                exc.message,
-                error_type="invalid_request_error",
-                code="invalid_header",
-                param=exc.header,
-            )
+        ctx = extract_context(request.headers)
 
         try:
             raw = await request.json()
@@ -698,7 +680,7 @@ async def _stream(call: _Call) -> Response:
             outcome = type(exc).__name__
             breaker.record_failure(permit)
             err = _translate_transport_error(exc, route)
-            yield f"data: {err.body.model_dump_json()}{chr(10)}{chr(10)}".encode()
+            yield f"data: {err.body.model_dump_json()}\n\n".encode()
         finally:
             if outcome == "client_disconnected":
                 breaker.release(permit)

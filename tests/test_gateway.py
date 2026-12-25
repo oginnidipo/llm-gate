@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import socket
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,19 +10,13 @@ from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 
 from llm_gate.app import create_app
 from llm_gate.config import parse_config
 from mock_upstream import MockUpstream
+from test_fallback import running
 
 ENV = {"PRIMARY_KEY": "sk-primary", "BACKUP_KEY": "sk-backup"}
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def make_config(upstream: MockUpstream, closed_port: int, **primary: Any) -> Any:
@@ -51,23 +43,8 @@ def make_config(upstream: MockUpstream, closed_port: int, **primary: Any) -> Any
 
 @asynccontextmanager
 async def live_gateway(config: Any) -> AsyncIterator[str]:
-    port = free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(
-            create_app(config, environ=ENV), host="127.0.0.1", port=port, log_level="warning"
-        )
-    )
-    task = asyncio.create_task(server.serve())
-    deadline = time.monotonic() + 5
-    while not server.started:
-        if time.monotonic() > deadline or task.done():
-            raise RuntimeError("gateway failed to start")
-        await asyncio.sleep(0.01)
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=5)
+    async with running(create_app(config, environ=ENV)) as client:
+        yield str(client.base_url).rstrip("/")
 
 
 @pytest.fixture
