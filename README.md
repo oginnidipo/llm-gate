@@ -119,6 +119,9 @@ providers:
     base_url: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
     circuit_breaker: {failure_threshold: 5, cooldown_seconds: 30}
+  openrouter:
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
 
 routes:
   - model: gpt-4o
@@ -138,6 +141,10 @@ routes:
 ## Redaction
 
 ```yaml
+providers:
+  local-vllm:
+    base_url: http://127.0.0.1:8000/v1
+
 redaction:                      # default for every route
   entities: [email, phone, ssn, api_key, bearer_token, credit_card]
   request: true                 # before the body is sent upstream
