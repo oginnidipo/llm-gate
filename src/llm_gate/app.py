@@ -26,13 +26,13 @@ from llm_gate.config import GatewayConfig
 from llm_gate.limits import AcquireDecision, BudgetExceeded, PolicyEnforcer, RateLimitExceeded
 from llm_gate.models import (
     ChatCompletionRequest,
+    ErrorDetail,
     ErrorResponse,
     HealthResponse,
     ModelCard,
     ModelList,
     UpstreamError,
     Usage,
-    error_response,
 )
 from llm_gate.pricing import PricingTable, extract_completion_text, normalize_usage
 from llm_gate.redaction import Redactor
@@ -44,7 +44,6 @@ from llm_gate.router import (
     ResolvedRoute,
     Router,
     UnknownModel,
-    UpstreamStream,
     extract_context,
 )
 from llm_gate.sse import SSERedactor
@@ -133,8 +132,8 @@ def _json_error(
     request_id: str | None = None,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
-    body: ErrorResponse = error_response(
-        status_code, message, error_type=error_type, code=code, param=param
+    body = ErrorResponse(
+        error=ErrorDetail(message=message, type=error_type, param=param, code=code)
     )
     out_headers = dict(headers or {})
     if request_id:
@@ -264,7 +263,6 @@ def create_app(
                     provider.shutdown()
 
     app = FastAPI(title="llm-gate", version=__version__, lifespan=lifespan)
-    app.state.config = config
     app.state.enforcer = PolicyEnforcer(config, clock=clock)
     app.state.pricing = PricingTable(config.pricing)
     app.state.metrics = Metrics(config)
@@ -625,7 +623,7 @@ async def _stream(call: _Call) -> Response:
     started = time.monotonic()
     ctx, payload = call.ctx, call.payload
 
-    async def attempt(route: ResolvedRoute) -> tuple[UpstreamStream, float] | _Failure:
+    async def attempt(route: ResolvedRoute) -> tuple[httpx.Response, float] | _Failure:
         dispatched = time.monotonic()
         try:
             stream = await call.router.open_stream(route, payload, ctx)
@@ -634,11 +632,11 @@ async def _stream(call: _Call) -> Response:
         if stream.status_code < 400:
             return stream, dispatched
         try:
-            body = await stream.read()
+            body = await stream.aread()
         except httpx.HTTPError:
             body = b""
         finally:
-            await stream.close()
+            await stream.aclose()
         return _status_failure(stream.status_code, body, stream.headers, route, call)
 
     result = await _dispatch(call, "chat.completion.stream", attempt)
@@ -658,7 +656,8 @@ async def _stream(call: _Call) -> Response:
         rewriter = SSERedactor(call.redactor) if call.redactor else None
         first_output_seen = False
         try:
-            async for chunk in stream.iter_bytes():
+            # Decoded, so that a compressing upstream can still be inspected.
+            async for chunk in stream.aiter_bytes():
                 collector.feed(chunk)
                 if not first_output_seen and collector.has_output:
                     first_output_seen = True
@@ -704,7 +703,7 @@ async def _stream(call: _Call) -> Response:
                 completion_tokens=usage.completion_tokens,
                 cost_usd=cost_usd,
             )
-            await stream.close()
+            await stream.aclose()
 
     return StreamingResponse(relay(), media_type=media_type, headers=headers)
 
