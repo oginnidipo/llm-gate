@@ -84,7 +84,6 @@ class BudgetExceeded(Exception):
 class AcquireDecision:
     """Rate limit metadata for an admitted request."""
 
-    tenant_id: str
     request_limit: int | None = None
     request_remaining: int | None = None
     request_reset_seconds: float | None = None
@@ -164,7 +163,7 @@ class PolicyEnforcer:
         effective_tenant = tenant_id or "default"
         policy = self._config.policy_for_tenant(tenant_id)
         if policy is None:
-            return AcquireDecision(tenant_id=effective_tenant)
+            return AcquireDecision()
 
         with self._lock:
             now = self._clock()
@@ -251,7 +250,6 @@ class PolicyEnforcer:
                     req_reset = max(0.0, (state.request_timestamps[0] + rl.window_seconds) - now)
 
             return AcquireDecision(
-                tenant_id=effective_tenant,
                 request_limit=req_limit,
                 request_remaining=req_remaining,
                 request_reset_seconds=req_reset,

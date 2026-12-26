@@ -1,4 +1,4 @@
-"""OpenAI-compatible request, response, usage, and error shapes.
+"""OpenAI-compatible request, usage, and error shapes.
 
 Requests allow extra fields so provider-specific parameters pass through
 unchanged. Responses are relayed as the upstream returned them.
@@ -45,25 +45,6 @@ class Usage(BaseModel):
             return None
 
 
-class ChatCompletionChoice(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    index: int
-    message: ChatMessage
-    finish_reason: str | None = None
-
-
-class ChatCompletionResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    id: str
-    object: Literal["chat.completion"] = "chat.completion"
-    created: int
-    model: str
-    choices: list[ChatCompletionChoice]
-    usage: Usage | None = None
-
-
 class ModelCard(BaseModel):
     id: str
     object: Literal["model"] = "model"
@@ -104,24 +85,9 @@ class UpstreamError(Exception):
         *,
         error_type: str,
         code: str,
-        param: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.body = ErrorResponse(
-            error=ErrorDetail(message=message, type=error_type, param=param, code=code)
+            error=ErrorDetail(message=message, type=error_type, code=code)
         )
-
-
-def error_response(
-    status_code: int,
-    message: str,
-    *,
-    error_type: str,
-    code: str | None = None,
-    param: str | None = None,
-) -> ErrorResponse:
-    del status_code
-    return ErrorResponse(
-        error=ErrorDetail(message=message, type=error_type, param=param, code=code)
-    )

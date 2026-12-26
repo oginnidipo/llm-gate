@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -55,31 +55,6 @@ class ResolvedRoute:
     def pricing_model(self) -> str:
         """A fallback may be a different model, so price what actually served the request."""
         return self.upstream_model if self.is_fallback else self.public_model
-
-
-@dataclass
-class UpstreamStream:
-    """An open upstream streaming response. The caller must close it."""
-
-    response: httpx.Response
-
-    @property
-    def status_code(self) -> int:
-        return self.response.status_code
-
-    @property
-    def headers(self) -> httpx.Headers:
-        return self.response.headers
-
-    def iter_bytes(self) -> AsyncIterator[bytes]:
-        # Decoded, so that a compressing upstream can still be inspected.
-        return self.response.aiter_bytes()
-
-    async def read(self) -> bytes:
-        return await self.response.aread()
-
-    async def close(self) -> None:
-        await self.response.aclose()
 
 
 def extract_context(headers: Mapping[str, str]) -> RequestContext:
@@ -134,10 +109,6 @@ class Router:
             for index, target in enumerate([route, *route.fallbacks])
         ]
 
-    def resolve(self, model: str) -> ResolvedRoute:
-        """The primary target for a model."""
-        return self.candidates(model)[0]
-
     def breaker(self, route: ResolvedRoute) -> CircuitBreaker:
         """One breaker per provider and upstream model, shared by every route that uses it."""
         key = (route.provider_name, route.upstream_model)
@@ -188,7 +159,7 @@ class Router:
 
     async def open_stream(
         self, route: ResolvedRoute, payload: dict[str, object], ctx: RequestContext
-    ) -> UpstreamStream:
+    ) -> httpx.Response:
         request = self._client.build_request(
             "POST",
             self._url(route),
@@ -196,5 +167,4 @@ class Router:
             headers=self.upstream_headers(route, ctx),
             timeout=self._timeout(route),
         )
-        response = await self._client.send(request, stream=True)
-        return UpstreamStream(response)
+        return await self._client.send(request, stream=True)

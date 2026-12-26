@@ -22,7 +22,7 @@ def test_extract_context_rejects_bad_tenant() -> None:
     assert exc.value.header == "x-tenant-id"
 
 
-def test_resolve_unknown_model() -> None:
+def test_candidates_unknown_model() -> None:
     import httpx
 
     cfg = parse_config(
@@ -32,7 +32,8 @@ def test_resolve_unknown_model() -> None:
         }
     )
     router = Router(cfg, httpx.AsyncClient(), {})
-    assert router.resolve("a").upstream_model == "b"
+    route = router.candidates("a")[0]
+    assert route.upstream_model == "b"
     with pytest.raises(UnknownModel):
-        router.resolve("b")
-    assert "authorization" not in router.upstream_headers(router.resolve("a"), extract_context({}))
+        router.candidates("b")
+    assert "authorization" not in router.upstream_headers(route, extract_context({}))

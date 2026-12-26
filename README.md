@@ -44,7 +44,7 @@ client ──HTTP──> llm-gate ──HTTP──> provider A (OpenAI-compatibl
 | Module | Responsibility |
 |--------|----------------|
 | `config.py` | Pydantic schema and YAML loading. Rejects unknown keys, duplicate keys, unknown providers, duplicate routes, and missing provider credentials. |
-| `models.py` | OpenAI-compatible request, response, usage, and error shapes. |
+| `models.py` | OpenAI-compatible request, usage, and error shapes. |
 | `router.py` | Resolves a public model to a provider, extracts tenant and request context from headers, and dispatches upstream with `httpx.AsyncClient`. |
 | `pricing.py` | Built-in model pricing table, USD cost calculation, and fallback token estimation. |
 | `limits.py` | Thread-safe sliding-window rate limits and rolling token/USD budget enforcement. |
